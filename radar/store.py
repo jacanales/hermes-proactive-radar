@@ -7,6 +7,7 @@ import sqlite3
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -28,6 +29,27 @@ class Scope:
 
 _FK_OFF_MARKER = "-- pragma: foreign_keys=off"
 _FTS_TOKEN = re.compile(r"[0-9A-Za-zÀ-ÿ_]{3,}")
+
+# How long a row derived from Google's APIs may live. Google puts a 30-day ceiling on what comes out of Gmail and
+# Calendar, so a fact the agent inferred holds for 30 days from the moment it was learnt; a fact the owner stated
+# themselves has no date at all. A task is the owner's own paperwork, so it is never dated while it is still being
+# worked on and, once closed, waits 90 idle days before it goes.
+FACT_HOLD_DAYS = 30
+CLOSED_TASK_HOLD_DAYS = 90
+
+
+def _hold(stamp: str, days: int) -> str:
+    """The store's stamp format, ``days`` later than ``stamp``.
+
+    ``stamp`` arrives in either shape the store sees in practice: the plain ``...:00Z`` that the tests and the
+    migrations use, or the one carrying microseconds that :func:`radar.runtime.iso` writes for a real clock. Both are
+    accepted, because a date computed from a live timestamp must not be the thing that fails.
+    """
+    moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return (moment + timedelta(days=days)).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
 
 
 class Store:
@@ -52,6 +74,8 @@ class Store:
         self._conn_lock = threading.Lock()
         self._closed = False
         self._migrate()
+        self._facts_expire = self._has_expiry("facts")
+        self._tasks_expire = self._has_expiry("tasks")
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -81,6 +105,11 @@ class Store:
     @property
     def _scope_values(self) -> tuple[str, str]:
         return self.scope.profile_key, self.scope.owner_id
+
+    def _has_expiry(self, table: str) -> bool:
+        """Whether migration 017 has added ``expires_at`` to this table. A database that predates it still takes
+        writes — they land without a date — so opening it backfills instead of refusing."""
+        return any(row["name"] == "expires_at" for row in self.db.execute(f"PRAGMA table_info({table})"))
 
     def _migrate(self) -> None:
         db = self.db
@@ -2133,6 +2162,12 @@ class Store:
                  float(confidence), origin_signal_id),
             )
             self._refresh_task_fts(db, task_id, title, summary, entities)
+            # An open task is work in progress and never carries a date; one that starts out closed begins its hold.
+            if self._tasks_expire and status in TASK_TERMINAL:
+                db.execute(
+                    "UPDATE tasks SET expires_at=? WHERE profile_key=? AND owner_id=? AND id=?",
+                    (_hold(now, CLOSED_TASK_HOLD_DAYS), *self._scope_values, task_id),
+                )
         return {"id": task_id, "status": status, "version": 1}
 
     def get_task(self, task_id: str) -> dict[str, Any]:
@@ -2312,11 +2347,16 @@ class Store:
                 raise KeyError(task_id)
             if row["status"] != status:
                 validate_transition("task", row["status"], status)
+            sets = """status=?, closed_reason=?, updated_at=?, revision=revision+1, version=version+1,
+                          snoozed_until=CASE WHEN ?='snoozed' THEN snoozed_until ELSE NULL END"""
+            params: list[Any] = [status, reason, now, status]
+            if self._tasks_expire:
+                # Closing starts the 90 idle days; reopening withdraws the date, because the owner is on it again.
+                sets += ", expires_at=?"
+                params.append(_hold(now, CLOSED_TASK_HOLD_DAYS) if status in TASK_TERMINAL else None)
             db.execute(
-                """UPDATE tasks SET status=?, closed_reason=?, updated_at=?, revision=revision+1, version=version+1,
-                          snoozed_until=CASE WHEN ?='snoozed' THEN snoozed_until ELSE NULL END
-                   WHERE profile_key=? AND owner_id=? AND id=?""",
-                (status, reason, now, status, *self._scope_values, task_id),
+                f"UPDATE tasks SET {sets} WHERE profile_key=? AND owner_id=? AND id=?",
+                (*params, *self._scope_values, task_id),
             )
             if status in TASK_TERMINAL:
                 db.execute(
@@ -2546,17 +2586,31 @@ class Store:
             raise ValueError("fact key and value are required")
         confidence = max(0.0, min(1.0, float(confidence)))
         provenance = self._object(provenance, "provenance")
-        with self.transaction() as db:
-            db.execute(
-                """INSERT INTO facts
-                (id, profile_key, owner_id, created_at, updated_at, revision, key, value, confidence, provenance_json)
-                VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
-                ON CONFLICT(profile_key, owner_id, key) DO UPDATE SET
-                  updated_at=excluded.updated_at, revision=facts.revision+1,
+        # What the agent inferred holds for 30 days from the moment it was learnt, the ceiling Google puts on what
+        # comes out of its APIs; a fact the owner stated themselves carries no date and stays until they remove it.
+        expires_at = None if provenance.get("origin") == "owner" else _hold(now, FACT_HOLD_DAYS)
+        columns = "id, profile_key, owner_id, created_at, updated_at, revision, key, value, confidence, provenance_json"
+        values = "?, ?, ?, ?, ?, 1, ?, ?, ?, ?"
+        params: list[Any] = [
+            f"fact:{key}", *self._scope_values, now, now, key, value.strip(), confidence, canonical_json(provenance),
+        ]
+        update = """updated_at=excluded.updated_at, revision=facts.revision+1,
                   value=CASE WHEN excluded.confidence>=facts.confidence THEN excluded.value ELSE facts.value END,
                   confidence=MAX(facts.confidence, excluded.confidence),
-                  provenance_json=CASE WHEN excluded.confidence>=facts.confidence THEN excluded.provenance_json ELSE facts.provenance_json END""",
-                (f"fact:{key}", *self._scope_values, now, now, key, value.strip(), confidence, canonical_json(provenance)),
+                  provenance_json=CASE WHEN excluded.confidence>=facts.confidence THEN excluded.provenance_json ELSE facts.provenance_json END"""
+        if self._facts_expire:
+            columns += ", expires_at"
+            values += ", ?"
+            params.append(expires_at)
+            # Seeing the same fact again pushes its date out; a weaker guess that loses the value does not move it.
+            update += """,
+                  expires_at=CASE WHEN excluded.confidence>=facts.confidence THEN excluded.expires_at ELSE facts.expires_at END"""
+        with self.transaction() as db:
+            db.execute(
+                f"""INSERT INTO facts ({columns}) VALUES ({values})
+                ON CONFLICT(profile_key, owner_id, key) DO UPDATE SET
+                  {update}""",
+                params,
             )
 
     def record_owner_fact(self, *, key: str, value: str, provenance: dict[str, Any], now: str) -> None:
@@ -2808,6 +2862,36 @@ class Store:
         return [self._decode(row) or {} for row in rows]
 
     # -- housekeeping -----------------------------------------------------------------------
+    def _purge_expired_tasks(self, db: sqlite3.Connection, now: str) -> int:
+        """Delete the tasks whose date has passed, inside the caller's transaction, along with what hangs off them:
+        their signal and chat links go, their search rows go, and a timer still counting for one is cancelled. Rows
+        that merely mention a task — a proposal, a job, a pattern, a delivered notice — are the owner's own history
+        and stay, losing only the pointer to a task that is no longer there."""
+        ids = [
+            row["id"]
+            for row in db.execute(
+                """SELECT id FROM tasks WHERE profile_key=? AND owner_id=?
+                     AND expires_at IS NOT NULL AND expires_at<=?""",
+                (*self._scope_values, now),
+            )
+        ]
+        if not ids:
+            return 0
+        marks = ",".join("?" for _ in ids)
+        scope = (*self._scope_values, *ids)
+        for table in ("task_signals", "task_sessions", "tasks_fts"):
+            db.execute(f"DELETE FROM {table} WHERE profile_key=? AND owner_id=? AND task_id IN ({marks})", scope)
+        db.execute(
+            f"""UPDATE followups SET status='cancelled', task_id=NULL, updated_at=?, revision=revision+1
+                 WHERE profile_key=? AND owner_id=? AND task_id IN ({marks})
+                   AND status NOT IN ('completed','cancelled','expired')""",
+            (now, *scope),
+        )
+        for table in ("proposals", "jobs", "patterns", "outbox"):
+            db.execute(f"UPDATE {table} SET task_id=NULL WHERE profile_key=? AND owner_id=? AND task_id IN ({marks})", scope)
+        deleted = db.execute(f"DELETE FROM tasks WHERE profile_key=? AND owner_id=? AND id IN ({marks})", scope)
+        return deleted.rowcount
+
     def prune_expired(self, now: str, audit_before: str | None = None) -> dict[str, int]:
         counts: dict[str, int] = {}
         with self.transaction() as db:
@@ -2838,6 +2922,14 @@ class Store:
                 (*self._scope_values, now),
             )
             counts["observations"] = observations.rowcount
+            # The facts and the tasks carry their own date since migration 017: this is what makes it mean anything.
+            facts = db.execute(
+                """DELETE FROM facts WHERE profile_key=? AND owner_id=?
+                     AND expires_at IS NOT NULL AND expires_at<=?""",
+                (*self._scope_values, now),
+            )
+            counts["facts"] = facts.rowcount
+            counts["tasks"] = self._purge_expired_tasks(db, now)
             if audit_before:
                 audit = db.execute(
                     "DELETE FROM audit WHERE profile_key=? AND owner_id=? AND created_at<?",

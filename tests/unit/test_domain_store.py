@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -340,3 +341,233 @@ def test_followup_transition_is_revision_checked_and_scope_bound(tmp_path: Path)
     with pytest.raises(KeyError):
         other.transition_state("followup", "followup-1", "checking", "ready", 2, NOW)
     other.close()
+
+
+def test_migration_017_backfills_expiry_for_inferred_facts_and_closed_tasks(tmp_path: Path, monkeypatch):
+    """017 runs once, over the rows that are already there: what the agent inferred gets a 30-day hold from the day it
+    lands, a fact the owner stated never expires, and a task only dates itself once it is closed."""
+    migrations = Store.migration_dir
+    before_017 = tmp_path / "migrations"
+    before_017.mkdir()
+    for migration in sorted(migrations.glob("*.sql")):
+        if migration.name < "017":
+            (before_017 / migration.name).write_text(migration.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(Store, "migration_dir", before_017)
+
+    path = tmp_path / "legacy.sqlite3"
+    legacy = Store(path, Scope("profile-a", "owner-a"))
+    legacy.upsert_fact(
+        key="entregas zooplus",
+        value="Carrer Rosselló 66, L'Hospitalet de Llobregat",
+        confidence=0.6,
+        provenance={"origin": "agent", "source": "gmail"},
+        now=NOW,
+    )
+    legacy.record_owner_fact(key="coche propio", value="viaja conduciendo", provenance={"stated_in": "chat"}, now=NOW)
+    legacy.create_task(
+        task_id="task-open",
+        kind="commitment",
+        title="Contrato Aquaservice",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+    legacy.create_task(
+        task_id="task-closed",
+        kind="commitment",
+        title="Contrato Verisure",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+    legacy.set_task_status("task-closed", "done", now=NOW, reason="answered")
+    assert legacy.status()["schema_version"] == 16
+    legacy.close()
+
+    monkeypatch.setattr(Store, "migration_dir", migrations)
+    not_before = datetime.now(timezone.utc)
+    store = Store(path, Scope("profile-a", "owner-a"))
+    not_after = datetime.now(timezone.utc)
+
+    assert store.status()["schema_version"] == 17
+    facts = {row["key"]: row["expires_at"] for row in store.db.execute("SELECT key, expires_at FROM facts")}
+    hold = timedelta(days=30)
+    inferred = datetime.strptime(facts["entregas zooplus"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    assert not_before + hold - timedelta(seconds=5) <= inferred <= not_after + hold + timedelta(seconds=5)
+    assert facts["coche propio"] is None
+
+    tasks = {row["id"]: row["expires_at"] for row in store.db.execute("SELECT id, expires_at FROM tasks")}
+    closed_at = datetime.strptime(NOW, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    assert tasks["task-closed"] == (closed_at + timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    assert tasks["task-open"] is None
+    store.close()
+
+
+def _days_after(stamp: str, days: int) -> str:
+    moment = datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return (moment + timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def test_what_the_agent_inferred_is_dated_and_what_the_owner_stated_is_not(tmp_path: Path):
+    """The date is written as rows land, not only once by the migration: an inferred fact holds for 30 days from the
+    moment it was learnt, and a fact the owner stated has no date at all."""
+    store = Store(tmp_path / "radar.sqlite3", Scope("profile-a", "owner-a"))
+
+    store.upsert_fact(
+        key="entregas zooplus",
+        value="Carrer Rosselló 66, L'Hospitalet de Llobregat",
+        confidence=0.6,
+        provenance={"origin": "agent", "source": "gmail"},
+        now=NOW,
+    )
+    store.record_owner_fact(key="coche propio", value="viaja conduciendo", provenance={"stated_in": "chat"}, now=NOW)
+
+    facts = {row["key"]: row["expires_at"] for row in store.db.execute("SELECT key, expires_at FROM facts")}
+    assert facts["entregas zooplus"] == _days_after(NOW, 30)
+    assert facts["coche propio"] is None
+
+    # Seeing the same fact again extends the hold: it was refreshed, so Google's 30 days start again from here.
+    later = _days_after(NOW, 5)
+    store.upsert_fact(
+        key="entregas zooplus",
+        value="Carrer Rosselló 66, L'Hospitalet de Llobregat",
+        confidence=0.8,
+        provenance={"origin": "agent", "source": "gmail"},
+        now=later,
+    )
+    facts = {row["key"]: row["expires_at"] for row in store.db.execute("SELECT key, expires_at FROM facts")}
+    assert facts["entregas zooplus"] == _days_after(later, 30)
+    store.close()
+
+
+def test_a_task_is_dated_only_once_it_is_closed_and_loses_the_date_when_it_reopens(tmp_path: Path):
+    """An open task is the owner's work in progress and must never carry a date; closing it starts a 90-day idle hold,
+    and reopening it (a merged task that a new signal brings back) withdraws that date again."""
+    store = Store(tmp_path / "radar.sqlite3", Scope("profile-a", "owner-a"))
+    store.create_task(
+        task_id="task-open",
+        kind="commitment",
+        title="Contrato Aquaservice",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+    store.create_task(
+        task_id="task-merged",
+        kind="commitment",
+        title="Contrato Verisure",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+
+    store.set_task_status("task-merged", "abandoned", now=NOW, reason="consolidated")
+
+    assert store.get_task("task-open")["expires_at"] is None
+    assert store.get_task("task-merged")["expires_at"] == _days_after(NOW, 90)
+
+    store.set_task_status("task-merged", "open", now=NOW, reason="a new signal")
+
+    assert store.get_task("task-merged")["expires_at"] is None
+    store.close()
+
+
+def test_prune_expired_drops_expired_facts_and_closed_tasks_with_what_hangs_off_them(tmp_path: Path):
+    """The purge is what makes the dates mean something: it removes the rows whose date has passed, and nothing else.
+    A stated fact, an open task and a task reopened before its date all stay."""
+    store = Store(tmp_path / "radar.sqlite3", Scope("profile-a", "owner-a"))
+    store.upsert_fact(
+        key="entregas zooplus",
+        value="Carrer Rosselló 66, L'Hospitalet de Llobregat",
+        confidence=0.6,
+        provenance={"origin": "agent", "source": "gmail"},
+        now=NOW,
+    )
+    store.record_owner_fact(key="coche propio", value="viaja conduciendo", provenance={"stated_in": "chat"}, now=NOW)
+    store.create_task(
+        task_id="settled",
+        kind="commitment",
+        title="Contrato Verisure",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+    store.set_task_status("settled", "done", now=NOW, reason="answered")
+    store.create_task(
+        task_id="reopened",
+        kind="commitment",
+        title="Contrato Aquaservice",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+    store.set_task_status("reopened", "abandoned", now=NOW, reason="consolidated")
+    store.set_task_status("reopened", "open", now=NOW, reason="a new signal")
+    store.create_task(
+        task_id="alive",
+        kind="commitment",
+        title="Cita nutricionista",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+    store.link_task_session("settled", "session-1", "answered", now=NOW)
+    store.link_task_session("alive", "session-1", "born", now=NOW)
+
+    # Day 31: the inferred fact is past its 30-day hold; the tasks are still inside their 90.
+    day_31 = _days_after(NOW, 31)
+    counts = store.prune_expired(day_31)
+    assert counts["facts"] == 1
+    assert counts["tasks"] == 0
+    facts = {row["key"] for row in store.db.execute("SELECT key FROM facts")}
+    assert facts == {"coche propio"}
+    assert {task["id"] for task in store.list_tasks()} == {"settled", "reopened", "alive"}
+
+    # Day 91: the closed task goes, with its chat links and its search row, and the open ones are untouched.
+    day_91 = _days_after(NOW, 91)
+    counts = store.prune_expired(day_91)
+    assert counts["facts"] == 0
+    assert counts["tasks"] == 1
+    assert {task["id"] for task in store.list_tasks()} == {"reopened", "alive"}
+    sessions = {row["task_id"] for row in store.db.execute("SELECT task_id FROM task_sessions")}
+    assert sessions == {"alive"}
+    indexed = {row["task_id"] for row in store.db.execute("SELECT task_id FROM tasks_fts")}
+    assert "settled" not in indexed
+    store.close()
+
+
+def test_a_task_closed_from_a_live_clock_still_gets_its_date(tmp_path: Path):
+    """A real clock writes microseconds (radar.runtime.iso), and the native job that closes a task from the panel uses
+    exactly that shape: the date must still be computed and the status must still move, not roll back."""
+    store = Store(tmp_path / "radar.sqlite3", Scope("profile-a", "owner-a"))
+    store.create_task(
+        task_id="inv",
+        kind="work_item",
+        title="Factura 2026-031",
+        summary="",
+        entities={},
+        expectations=[],
+        checklist=[],
+        now=NOW,
+    )
+    live = "2026-09-16T10:00:00.123456Z"
+
+    task = store.set_task_status("inv", "done", now=live, reason="owner_update")
+
+    assert task["status"] == "done"
+    assert task["expires_at"] == _days_after(NOW, 90)
+    store.close()
